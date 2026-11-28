@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: ruralfreight-postgis
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ruralfreight
+      POSTGRES_USER: ruralfreight
+      POSTGRES_PASSWORD: ruralfreight
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ruralfreight -d ruralfreight"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ruralfreight-api
+    env_file:
+      - .env.example
+    environment:
+      DATABASE_URL: postgresql+psycopg://ruralfreight:ruralfreight@db:5432/ruralfreight
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

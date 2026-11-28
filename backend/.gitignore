@@ -1,0 +1,45 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.env
+.secrets
+secrets.*
+credentials.*
+*service-account*.json
+*firebase-adminsdk*.json
+
+# Keys & certificates
+*.pem
+*.key
+*.crt
+*.cer
+*.csr
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+*.ppk
+
+# Local uploads & runtime artifacts (KYC, POD, temp files)
+uploads/
+*.sqlite
+*.sqlite3
+*.db
+
+# Python / virtualenv / caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
