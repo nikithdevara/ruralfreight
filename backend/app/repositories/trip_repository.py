@@ -24,7 +24,7 @@ class TripRepository:
             )
         )
         if for_update and self._is_postgres():
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update(of=Trip)
         return self.db.scalars(stmt).unique().one_or_none()
 
     def get_active_for_booking(self, booking_id: UUID) -> Trip | None:

@@ -11,6 +11,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { ROLE_HOME_PATHS, ROLE_LABELS } from '@/data/mockUsers';
+import { isFastApiMode } from '@/services/apiClient';
 import { useAuthStore } from '@/stores/useAuthStore';
 import type { UserRole } from '@/types';
 
@@ -21,7 +22,7 @@ export function DevRoleSwitcher() {
   const user = useAuthStore((s) => s.user);
   const switchMockRole = useAuthStore((s) => s.switchMockRole);
 
-  if (!import.meta.env.DEV) {
+  if (!import.meta.env.DEV || isFastApiMode()) {
     return null;
   }
 

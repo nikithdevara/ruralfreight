@@ -446,3 +446,172 @@ def test_tracking_provenance_rate_limit_dedup_and_out_of_order(
     fetched = client.get(f"/api/v1/trips/{trip['id']}", headers={"Authorization": f"Bearer {ctx['tok_a']}"}).json()
     assert fetched["current_lat"] == 16.40
     assert fetched["current_lng"] == 80.50
+
+
+def test_driver_scheduled_trip_cancellation_and_booking_cancel_isolation(
+    db_and_client: tuple[sessionmaker[Session], TestClient],
+) -> None:
+    db_factory, client = db_and_client
+    ctx = _setup_assigned_booking(db_factory, client, suffix="06")
+
+    # Driver cannot cancel booking directly
+    drv_bk_cancel = client.post(
+        f"/api/v1/bookings/{ctx['bk_id']}/cancel",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}"},
+        json={"reason": "Direct booking cancel"},
+    )
+    assert drv_bk_cancel.status_code == 403
+
+    trip = client.post(
+        "/api/v1/trips",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}"},
+        json={"booking_id": ctx["bk_id"]},
+    ).json()
+
+    # Assigned driver cancels scheduled trip -> succeeds and releases resources
+    can = client.post(
+        f"/api/v1/trips/{trip['id']}/cancel",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}"},
+        json={"reason": "Driver unavailable"},
+    )
+    assert can.status_code == 200
+    assert can.json()["status"] == "cancelled"
+
+    with db_factory() as db:
+        bk = db.scalars(select(Booking).where(Booking.id == UUID(ctx["bk_id"]))).one()
+        assert bk.status == BookingStatus.CANCELLED.value
+        assert all(not s.is_active for s in bk.shipment_snapshots)
+
+
+def test_non_consecutive_colocated_stops_and_invalid_route_rejection(
+    db_and_client: tuple[sessionmaker[Session], TestClient],
+) -> None:
+    db_factory, client = db_and_client
+    ctx = _setup_assigned_booking(db_factory, client, suffix="07")
+
+    # Make s_a's delivery co-located with s_a's pickup, separated by s_b's pickup/delivery:
+    # [s_a pickup @ Guntur Market, s_b pickup @ Tenali Yard, s_a delivery @ Guntur Market, s_b delivery @ Hub]
+    with db_factory() as db:
+        r_stops = db.scalars(select(RouteStop).where(RouteStop.route_plan_id == UUID(ctx["route_id"]))).all()
+        sa_pick = next(s for s in r_stops if str(s.shipment_id) == ctx["s_a"]["id"] and s.stop_type == "pickup")
+        sb_pick = next(s for s in r_stops if str(s.shipment_id) == ctx["s_b"]["id"] and s.stop_type == "pickup")
+        sa_drop = next(s for s in r_stops if str(s.shipment_id) == ctx["s_a"]["id"] and s.stop_type == "delivery")
+        sb_drop = next(s for s in r_stops if str(s.shipment_id) == ctx["s_b"]["id"] and s.stop_type == "delivery")
+        sa_drop.location_name = sa_pick.location_name
+        sa_drop.lat = sa_pick.lat
+        sa_drop.lng = sa_pick.lng
+        ordered = [sa_pick, sb_pick, sa_drop, sb_drop]
+        for idx, s in enumerate(ordered, start=1):
+            s.stop_sequence = -idx
+        db.flush()
+        for idx, s in enumerate(ordered, start=1):
+            s.stop_sequence = idx
+        db.commit()
+
+    trip = client.post(
+        "/api/v1/trips",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}"},
+        json={"booking_id": ctx["bk_id"]},
+    ).json()
+    # Non-consecutive co-located stops must NOT be merged -> 4 distinct TripStops
+    assert len(trip["stops"]) == 4
+
+    # RoutePlan with mismatched proposal_version rejected
+    ctx2 = _setup_assigned_booking(db_factory, client, suffix="08")
+    from app.models.routing import RoutePlan
+
+    with db_factory() as db:
+        rp = db.scalars(select(RoutePlan).where(RoutePlan.id == UUID(ctx2["route_id"]))).one()
+        rp.proposal_version = 99
+        db.commit()
+
+    bad_rp = client.post(
+        "/api/v1/trips",
+        headers={"Authorization": f"Bearer {ctx2['tok_d']}"},
+        json={"booking_id": ctx2["bk_id"]},
+    )
+    assert bad_rp.status_code == 400
+    assert bad_rp.json()["code"] == "STALE_ROUTE_PLAN"
+
+
+def test_trip_cross_actor_isolation_spoofing_and_validation(
+    db_and_client: tuple[sessionmaker[Session], TestClient],
+) -> None:
+    db_factory, client = db_and_client
+    ctx = _setup_assigned_booking(db_factory, client, suffix="09")
+    other_drv = _register(client, role="driver", email="odrv_09@rf.in", phone="+919849009991", org="ODRV")
+    other_biz = _register(client, role="business", email="obiz_09@rf.in", phone="+919849009992", org="OBiz")
+
+    trip = client.post(
+        "/api/v1/trips",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}"},
+        json={"booking_id": ctx["bk_id"]},
+    ).json()
+
+    # Duplicate active trip for same booking -> 409
+    dup_trip = client.post(
+        "/api/v1/trips",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}"},
+        json={"booking_id": ctx["bk_id"]},
+    )
+    assert dup_trip.status_code == 409
+    assert dup_trip.json()["code"] == "TRIP_ALREADY_ACTIVE"
+
+    # Unrelated driver and unrelated business cannot view or start trip
+    assert (
+        client.get(
+            f"/api/v1/trips/{trip['id']}", headers={"Authorization": f"Bearer {other_drv['accessToken']}"}
+        ).status_code
+        == 403
+    )
+    assert (
+        client.get(
+            f"/api/v1/trips/{trip['id']}", headers={"Authorization": f"Bearer {other_biz['accessToken']}"}
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/v1/trips/{trip['id']}/start", headers={"Authorization": f"Bearer {other_drv['accessToken']}"}
+        ).status_code
+        == 403
+    )
+
+    # Start trip + idempotent replay (no duplicate trip_started event)
+    st1 = client.post(
+        f"/api/v1/trips/{trip['id']}/start",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}", "Idempotency-Key": "st-iso-1"},
+    )
+    st2 = client.post(
+        f"/api/v1/trips/{trip['id']}/start",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}", "Idempotency-Key": "st-iso-1"},
+    )
+    assert st1.status_code == 200 and st2.status_code == 200
+    assert len(st2.json()["tracking_events"]) == 1
+
+    # Client cannot spoof source or is_live_gps
+    spoof = client.post(
+        f"/api/v1/trips/{trip['id']}/tracking",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}"},
+        json={"lat": 16.4, "lng": 80.5, "source": "gps_provider", "is_live_gps": True},
+    )
+    assert spoof.status_code == 201
+    assert spoof.json()["source"] == "driver_manual"
+    assert spoof.json()["is_live_gps"] is False
+
+    # Future recorded_at (>5 min) rejected -> 400; invalid lat -> 422
+    future_ts = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    bad_ts = client.post(
+        f"/api/v1/trips/{trip['id']}/tracking",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}"},
+        json={"lat": 16.4, "lng": 80.5, "recorded_at": future_ts},
+    )
+    assert bad_ts.status_code == 400
+    assert bad_ts.json()["code"] == "INVALID_RECORDED_AT"
+
+    bad_lat = client.post(
+        f"/api/v1/trips/{trip['id']}/tracking",
+        headers={"Authorization": f"Bearer {ctx['tok_d']}"},
+        json={"lat": 95.0, "lng": 80.5},
+    )
+    assert bad_lat.status_code == 422

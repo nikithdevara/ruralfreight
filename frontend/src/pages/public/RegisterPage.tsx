@@ -1,14 +1,17 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { ArrowRight } from 'lucide-react';
+import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Link, useNavigate } from 'react-router-dom';
 import { z } from 'zod';
+import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select } from '@/components/ui/select';
 import { ROLE_HOME_PATHS } from '@/data/mockUsers';
+import { ApiHttpError, isFastApiMode } from '@/services/apiClient';
 import { useAuthStore } from '@/stores/useAuthStore';
 
 const registerSchema = z.object({
@@ -18,14 +21,18 @@ const registerSchema = z.object({
   phone: z.string().min(10, 'Enter a valid 10-digit phone number'),
   email: z.string().email('Enter a valid email address'),
   town: z.string().min(2, 'Base town is required'),
-  password: z.string().min(6, 'Password must be at least 6 characters'),
+  password: z.string().min(8, 'Password must be at least 8 characters'),
 });
 
 type RegisterValues = z.infer<typeof registerSchema>;
 
 export function RegisterPage() {
   const navigate = useNavigate();
+  const fastApiMode = isFastApiMode();
   const signInAsMockRole = useAuthStore((s) => s.signInAsMockRole);
+  const registerUser = useAuthStore((s) => s.register);
+  const isLoading = useAuthStore((s) => s.isLoading);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const {
     register,
@@ -42,9 +49,32 @@ export function RegisterPage() {
 
   const accountType = watch('accountType');
 
-  const onSubmit = (values: RegisterValues) => {
-    signInAsMockRole(values.accountType);
-    navigate(ROLE_HOME_PATHS[values.accountType]);
+  const onSubmit = async (values: RegisterValues) => {
+    setSubmitError(null);
+    if (!fastApiMode) {
+      signInAsMockRole(values.accountType);
+      navigate(ROLE_HOME_PATHS[values.accountType]);
+      return;
+    }
+
+    try {
+      const user = await registerUser({
+        accountType: values.accountType,
+        fullName: values.fullName.trim(),
+        email: values.email.trim(),
+        phone: values.phone.trim(),
+        password: values.password,
+        organizationOrVehicle: values.organizationOrVehicle.trim(),
+        town: values.town.trim(),
+      });
+      navigate(ROLE_HOME_PATHS[user.role]);
+    } catch (err) {
+      setSubmitError(
+        err instanceof ApiHttpError
+          ? err.message
+          : 'Registration failed. Please check your details.',
+      );
+    }
   };
 
   return (
@@ -58,6 +88,11 @@ export function RegisterPage() {
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+            {submitError && (
+              <Alert variant="warning" className="border-error/30 bg-error-subtle text-error">
+                <div className="text-xs">{submitError}</div>
+              </Alert>
+            )}
             <div className="space-y-1.5">
               <Label htmlFor="reg-type">Account Type</Label>
               <Select id="reg-type" {...register('accountType')}>
@@ -138,8 +173,12 @@ export function RegisterPage() {
               )}
             </div>
 
-            <Button type="submit" className="w-full">
-              Continue to {accountType} Portal (Mock)
+            <Button type="submit" className="w-full" disabled={isLoading}>
+              {isLoading
+                ? 'Creating Account...'
+                : fastApiMode
+                  ? `Create ${accountType} Account`
+                  : `Continue to ${accountType} Portal (Mock)`}
               <ArrowRight className="h-4 w-4" />
             </Button>
 

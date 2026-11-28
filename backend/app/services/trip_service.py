@@ -17,17 +17,21 @@ from app.models.booking import (
     DriverStatus,
     VehicleAssignment,
 )
-from app.models.logistics import Vehicle, VehicleStatus
+from app.models.logistics import Shipment, ShipmentStatus, Vehicle, VehicleStatus
 from app.models.pooling import IdempotencyRecord
 from app.models.profile import DriverProfile, TransporterProfile
 from app.models.routing import RoutePlan, RouteStop
 from app.models.trip import (
+    DeliveryProof,
+    PodVerificationStatus,
     TrackingEvent,
     TrackingSource,
     Trip,
+    TripException,
     TripStatus,
     TripStop,
     TripStopShipment,
+    TripStopShipmentStatus,
     TripStopStatus,
 )
 from app.models.user import User, UserRole
@@ -38,8 +42,10 @@ from app.repositories.trip_repository import TripRepository
 from app.schemas.booking import CancelBookingRequest
 from app.schemas.trip import (
     CancelTripRequest,
+    CompleteStopRequest,
     CreateTripRequest,
     RecordTrackingRequest,
+    ReportStopIssueRequest,
     TrackingEventOut,
     TripResponse,
     TripStopOut,
@@ -288,10 +294,28 @@ def _group_route_stops_into_trip_stops(
                 message="Route stops contain duplicate or non-positive stop sequences.",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
+        if rs.shipment_id not in expected_shipment_ids:
+            raise AppError(
+                code="INVALID_ROUTE_STOPS",
+                message=f"Route stop references unexpected shipment {rs.shipment_id}.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
         seen_seqs.add(rs.stop_sequence)
         if rs.stop_type == "pickup":
+            if rs.shipment_id in pickup_seq_by_shp:
+                raise AppError(
+                    code="INVALID_ROUTE_STOPS",
+                    message=f"Duplicate pickup stop for shipment {rs.shipment_id}.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
             pickup_seq_by_shp[rs.shipment_id] = rs.stop_sequence
         elif rs.stop_type == "delivery":
+            if rs.shipment_id in delivery_seq_by_shp:
+                raise AppError(
+                    code="INVALID_ROUTE_STOPS",
+                    message=f"Duplicate delivery stop for shipment {rs.shipment_id}.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
             delivery_seq_by_shp[rs.shipment_id] = rs.stop_sequence
         else:
             raise AppError(
@@ -421,10 +445,15 @@ def create_trip(
             status_code=status.HTTP_400_BAD_REQUEST,
         )
     route_plan: RoutePlan | None = RouteRepository(db).get_by_id(booking.route_plan_id)
-    if route_plan is None or not route_plan.is_valid:
+    if (
+        route_plan is None
+        or not route_plan.is_valid
+        or route_plan.proposal_id != booking.proposal_id
+        or route_plan.proposal_version != booking.proposal_version
+    ):
         raise AppError(
             code="STALE_ROUTE_PLAN",
-            message="Associated route plan is missing or invalidated.",
+            message="Associated route plan is missing, invalidated, or does not match booking proposal version.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
@@ -564,6 +593,18 @@ def start_trip(
         d_stmt = d_stmt.with_for_update()
     vehicle = db.scalars(v_stmt).one()
     driver = db.scalars(d_stmt).one()
+    if not vehicle.is_active or vehicle.status != VehicleStatus.ASSIGNED.value:
+        raise AppError(
+            code="RESOURCE_STATE_MISMATCH",
+            message=f"Assigned vehicle is not in 'assigned' active state (status='{vehicle.status}').",
+            status_code=status.HTTP_409_CONFLICT,
+        )
+    if driver.status != DriverStatus.ASSIGNED.value:
+        raise AppError(
+            code="RESOURCE_STATE_MISMATCH",
+            message=f"Assigned driver is not in 'assigned' state (status='{driver.status}').",
+            status_code=status.HTTP_409_CONFLICT,
+        )
 
     now = datetime.now(UTC)
     prev_trip_status = trip.status
@@ -680,6 +721,7 @@ def cancel_scheduled_trip(
         trip.booking_id,
         CancelBookingRequest(reason=payload.reason or f"Scheduled trip {trip.trip_code} cancelled."),
         _commit=False,
+        _allow_assigned_driver=True,
     )
 
     try:
@@ -841,7 +883,7 @@ def list_trips(
         pooling_repo = PoolingRepository(db)
         for bid in biz_ids:
             proposal_ids.extend(p.id for p in pooling_repo.list_for_business(bid))
-        bookings = BookingRepository(db).list_bookings(proposal_ids=list(set(proposal_ids)), limit=200)
+        bookings = BookingRepository(db).list_bookings(proposal_ids=list(set(proposal_ids)), limit=1000)
         rows = repo.list_trips(
             status_filter=status_filter,
             booking_ids=[b.id for b in bookings],
@@ -859,4 +901,157 @@ def get_trip(db: Session, current_user: User, trip_id: UUID) -> TripResponse:
     if booking is None:
         raise AppError(code="BOOKING_NOT_FOUND", message="Associated booking not found.", status_code=404)
     _ensure_booking_read_access(db, current_user, booking)
+    return _to_trip_response(trip)
+
+
+def _get_stop_for_trip(trip: Trip, stop_id: UUID) -> TripStop:
+    for stop in trip.stops:
+        if stop.id == stop_id:
+            return stop
+    raise AppError(code="TRIP_STOP_NOT_FOUND", message="Trip stop not found.", status_code=404)
+
+
+def mark_stop_arrived(
+    db: Session,
+    current_user: User,
+    trip_id: UUID,
+    stop_id: UUID,
+) -> TripResponse:
+    trip = TripRepository(db).get_by_id(trip_id, for_update=True)
+    if trip is None:
+        raise AppError(code="TRIP_NOT_FOUND", message="Trip not found.", status_code=404)
+    _ensure_driver_transporter_or_admin(
+        db, current_user, transporter_id=trip.transporter_id, driver_id=trip.driver_id
+    )
+    if trip.status not in (TripStatus.IN_TRANSIT.value, TripStatus.EN_ROUTE_TO_PICKUP.value):
+        raise AppError(
+            code="INVALID_TRIP_STATE",
+            message=f"Trip must be active to mark stop arrival (current='{trip.status}').",
+            status_code=status.HTTP_409_CONFLICT,
+        )
+    stop = _get_stop_for_trip(trip, stop_id)
+    if stop.status == TripStopStatus.COMPLETED.value:
+        return _to_trip_response(trip)
+    stop.status = TripStopStatus.ARRIVED.value
+    stop.arrived_at = stop.arrived_at or datetime.now(UTC)
+    db.commit()
+    db.refresh(trip)
+    return _to_trip_response(trip)
+
+
+def complete_trip_stop(
+    db: Session,
+    current_user: User,
+    trip_id: UUID,
+    stop_id: UUID,
+    payload: CompleteStopRequest,
+) -> TripResponse:
+    trip = TripRepository(db).get_by_id(trip_id, for_update=True)
+    if trip is None:
+        raise AppError(code="TRIP_NOT_FOUND", message="Trip not found.", status_code=404)
+    _ensure_driver_transporter_or_admin(
+        db, current_user, transporter_id=trip.transporter_id, driver_id=trip.driver_id
+    )
+    if trip.status not in (TripStatus.IN_TRANSIT.value, TripStatus.EN_ROUTE_TO_PICKUP.value):
+        raise AppError(
+            code="INVALID_TRIP_STATE",
+            message=f"Trip must be active to complete a stop (current='{trip.status}').",
+            status_code=status.HTTP_409_CONFLICT,
+        )
+    stop = _get_stop_for_trip(trip, stop_id)
+    now = datetime.now(UTC)
+    if stop.status == TripStopStatus.COMPLETED.value:
+        return _to_trip_response(trip)
+
+    stop.status = TripStopStatus.COMPLETED.value
+    stop.arrived_at = stop.arrived_at or now
+    stop.completed_at = now
+    if payload.notes:
+        stop.notes = payload.notes
+
+    for tss in stop.stop_shipments:
+        tss.status = TripStopShipmentStatus.COMPLETED.value
+        tss.completed_at = now
+        shp = db.get(Shipment, tss.shipment_id)
+        if shp is not None:
+            if tss.action_type == "delivery":
+                shp.status = ShipmentStatus.DELIVERED.value
+                existing_pod = db.scalars(
+                    select(DeliveryProof).where(
+                        DeliveryProof.trip_stop_shipment_id == tss.id,
+                        DeliveryProof.is_latest.is_(True),
+                    )
+                ).first()
+                if existing_pod is None:
+                    db.add(
+                        DeliveryProof(
+                            trip_id=trip.id,
+                            trip_stop_shipment_id=tss.id,
+                            shipment_id=tss.shipment_id,
+                            revision_number=1,
+                            is_latest=True,
+                            recipient_name=payload.recipient_name or "Receiver",
+                            recipient_phone=payload.recipient_phone,
+                            otp_or_signature_ref=payload.otp_or_signature_ref,
+                            verification_status=PodVerificationStatus.SUBMITTED.value,
+                            submitted_by_user_id=current_user.id,
+                            submitted_at=now,
+                        )
+                    )
+            else:
+                shp.status = ShipmentStatus.IN_TRANSIT.value
+
+    if all(s.status == TripStopStatus.COMPLETED.value for s in trip.stops):
+        trip.status = TripStatus.COMPLETED.value
+        trip.completed_at = now
+        booking = BookingRepository(db).get_by_id(trip.booking_id, for_update=True)
+        if booking is not None:
+            booking.status = BookingStatus.COMPLETED.value
+            for bs in booking.shipment_snapshots:
+                bs.is_active = False
+            for asg in booking.assignments:
+                if asg.status == AssignmentStatus.ACTIVE.value:
+                    asg.status = AssignmentStatus.COMPLETED.value
+                    asg.released_at = now
+        vehicle = db.get(Vehicle, trip.vehicle_id)
+        if vehicle is not None:
+            vehicle.status = VehicleStatus.AVAILABLE.value
+        driver = db.get(DriverProfile, trip.driver_id)
+        if driver is not None:
+            driver.status = DriverStatus.AVAILABLE.value
+
+    db.commit()
+    db.refresh(trip)
+    return _to_trip_response(trip)
+
+
+def report_stop_issue(
+    db: Session,
+    current_user: User,
+    trip_id: UUID,
+    stop_id: UUID,
+    payload: ReportStopIssueRequest,
+) -> TripResponse:
+    trip = TripRepository(db).get_by_id(trip_id, for_update=True)
+    if trip is None:
+        raise AppError(code="TRIP_NOT_FOUND", message="Trip not found.", status_code=404)
+    _ensure_driver_transporter_or_admin(
+        db, current_user, transporter_id=trip.transporter_id, driver_id=trip.driver_id
+    )
+    stop = _get_stop_for_trip(trip, stop_id)
+    now = datetime.now(UTC)
+    db.add(
+        TripException(
+            trip_id=trip.id,
+            trip_stop_id=stop.id,
+            reason_code=payload.reason_code,
+            severity=payload.severity,
+            notes=payload.notes,
+            reported_by_user_id=current_user.id,
+            reported_at=now,
+        )
+    )
+    stop.notes = payload.notes
+    db.commit()
+    db.refresh(trip)
     return _to_trip_response(trip)

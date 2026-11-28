@@ -1,8 +1,10 @@
 import { ShieldAlert } from 'lucide-react';
 import { Link, Navigate, Outlet, useNavigate } from 'react-router-dom';
+import { PageLoader } from '@/components/common/PageLoader';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { ROLE_HOME_PATHS, ROLE_LABELS } from '@/data/mockUsers';
+import { isFastApiMode } from '@/services/apiClient';
 import { useAuthStore } from '@/stores/useAuthStore';
 import type { UserRole } from '@/types';
 
@@ -10,7 +12,12 @@ export function RoleGuard({ allowedRole }: { allowedRole: UserRole }) {
   const navigate = useNavigate();
   const user = useAuthStore((s) => s.user);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const isInitialized = useAuthStore((s) => s.isInitialized);
   const switchMockRole = useAuthStore((s) => s.switchMockRole);
+
+  if (!isInitialized) {
+    return <PageLoader />;
+  }
 
   if (!isAuthenticated || !user) {
     return <Navigate to="/login" replace />;
@@ -40,7 +47,7 @@ export function RoleGuard({ allowedRole }: { allowedRole: UserRole }) {
                   Go to {ROLE_LABELS[user.role]} Dashboard
                 </Link>
               </Button>
-              {import.meta.env.DEV && (
+              {import.meta.env.DEV && !isFastApiMode() && (
                 <Button
                   size="sm"
                   onClick={() => {

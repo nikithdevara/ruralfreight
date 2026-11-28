@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { ROLE_LABELS } from '@/data/mockUsers';
+import { isFastApiMode } from '@/services/apiClient';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { DevRoleSwitcher } from './DevRoleSwitcher';
 import { NotificationPopover } from './NotificationPopover';
@@ -27,8 +28,8 @@ export function AppTopbar({
   const user = useAuthStore((s) => s.user);
   const signOut = useAuthStore((s) => s.signOut);
 
-  const handleSignOut = () => {
-    signOut();
+  const handleSignOut = async () => {
+    await signOut();
     navigate('/login');
   };
 
@@ -48,10 +49,16 @@ export function AppTopbar({
           <span className="text-sm font-semibold text-ink-primary">
             {portalName}
           </span>
-          {import.meta.env.DEV && (
-            <Badge variant="neutral" className="hidden sm:inline-flex">
-              Mock Prototype
+          {isFastApiMode() ? (
+            <Badge variant="teal" className="hidden sm:inline-flex">
+              FastAPI Live
             </Badge>
+          ) : (
+            import.meta.env.DEV && (
+              <Badge variant="neutral" className="hidden sm:inline-flex">
+                Mock Prototype
+              </Badge>
+            )
           )}
         </div>
       </div>
@@ -89,9 +96,9 @@ export function AppTopbar({
               <DropdownMenuItem onClick={() => navigate('/')}>
                 Public Home
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={handleSignOut} className="text-error">
+              <DropdownMenuItem onClick={() => void handleSignOut()} className="text-error">
                 <LogOut className="h-3.5 w-3.5" />
-                Sign Out (Mock)
+                {isFastApiMode() ? 'Sign Out' : 'Sign Out (Mock)'}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>

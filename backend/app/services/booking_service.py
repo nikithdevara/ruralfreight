@@ -261,7 +261,7 @@ def _load_booking_shipments(
         .order_by(Shipment.id)
     )
     if for_update:
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update(of=Shipment)
     by_id = {s.id: s for s in db.scalars(stmt).unique().all()}
     return [by_id[sid] for sid in shp_ids if sid in by_id]
 
@@ -947,6 +947,7 @@ def cancel_booking(
     *,
     idempotency_key: str | None = None,
     _commit: bool = True,
+    _allow_assigned_driver: bool = False,
 ) -> BookingResponse:
     repo = BookingRepository(db)
     request_hash = json.dumps(
@@ -975,6 +976,13 @@ def cancel_booking(
         if proposal is None:
             raise AppError(code="PROPOSAL_NOT_FOUND", message="Proposal not found.", status_code=404)
         _ensure_proposal_access(db, proposal, current_user)
+    elif current_user.role == UserRole.DRIVER.value and _allow_assigned_driver:
+        drv = db.scalars(select(DriverProfile).where(DriverProfile.user_id == current_user.id)).one_or_none()
+        has_active_drv = drv is not None and any(
+            a.status == AssignmentStatus.ACTIVE.value and a.driver_id == drv.id for a in booking.assignments
+        )
+        if not has_active_drv:
+            raise AppError(code="FORBIDDEN", message="Driver is not assigned to this booking.", status_code=403)
     elif current_user.role != UserRole.ADMIN.value:
         raise AppError(code="FORBIDDEN", message="Insufficient permissions to cancel booking.", status_code=403)
 

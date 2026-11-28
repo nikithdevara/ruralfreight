@@ -33,8 +33,8 @@ class PoolingRepository:
             .where(PoolingProposal.id == proposal_id)
         )
         if for_update:
-            stmt = stmt.with_for_update()
-        return self.db.scalar(stmt)
+            stmt = stmt.with_for_update(of=PoolingProposal)
+        return self.db.scalars(stmt).unique().one_or_none()
 
     def shipment_in_active_proposal(
         self, shipment_id: UUID, *, exclude_proposal_id: UUID | None = None

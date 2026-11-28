@@ -13,7 +13,9 @@ from app.core.permissions import (
 )
 from app.db.session import get_db
 from app.models.profile import Business, DriverProfile, TransporterProfile
-from app.models.user import User, UserRole
+from app.models.user import User, UserRole, VerificationStatus
+from app.schemas.auth import UserOut
+from app.schemas.common import CamelSchema
 from app.schemas.profile import (
     BusinessProfileOut,
     BusinessProfileUpdate,
@@ -106,3 +108,36 @@ def update_my_driver_profile(
     db.commit()
     db.refresh(profile)
     return DriverProfileOut.model_validate(profile)
+
+
+class AdminVerificationUpdate(CamelSchema):
+    verification_status: VerificationStatus
+
+
+@router.get("/admin/users", response_model=list[UserOut])
+def admin_list_users(
+    _admin: User = Depends(require_roles(UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+) -> list[UserOut]:
+    users = list(db.scalars(select(User).order_by(User.created_at.desc())).all())
+    return [UserOut.model_validate(u) for u in users]
+
+
+@router.patch("/admin/users/{user_id}/verification", response_model=UserOut)
+def admin_update_user_verification(
+    user_id: UUID,
+    payload: AdminVerificationUpdate,
+    _admin: User = Depends(require_roles(UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+) -> UserOut:
+    user = db.get(User, user_id)
+    if user is None:
+        raise AppError(
+            code="USER_NOT_FOUND",
+            message="User not found.",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    user.verification_status = payload.verification_status.value
+    db.commit()
+    db.refresh(user)
+    return UserOut.model_validate(user)

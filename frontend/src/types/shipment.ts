@@ -25,8 +25,10 @@ export type ShipmentStatus =
   | 'pooling_matched'
   | 'proposed'
   | 'approved'
+  | 'assigned'
   | 'in_transit'
   | 'delivered'
+  | 'returned'
   | 'cancelled';
 
 export interface Shipment {

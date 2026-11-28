@@ -12,6 +12,19 @@ class CancelTripRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=500)
 
 
+class CompleteStopRequest(BaseModel):
+    recipient_name: str | None = Field(default=None, max_length=150)
+    recipient_phone: str | None = Field(default=None, max_length=32)
+    otp_or_signature_ref: str | None = Field(default=None, max_length=64)
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class ReportStopIssueRequest(BaseModel):
+    reason_code: str = Field(default="stop_delay", max_length=48)
+    severity: str = Field(default="medium", max_length=24)
+    notes: str = Field(min_length=2, max_length=500)
+
+
 class RecordTrackingRequest(BaseModel):
     lat: float = Field(ge=-90.0, le=90.0)
     lng: float = Field(ge=-180.0, le=180.0)

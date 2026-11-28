@@ -35,11 +35,22 @@ export interface Route {
   isSimulatedPreview: boolean;
 }
 
-export type BookingStatus = 'confirmed' | 'in_progress' | 'completed' | 'cancelled';
+export type BookingStatus =
+  | 'pending_transporter_acceptance'
+  | 'accepted'
+  | 'rejected'
+  | 'assigned'
+  | 'interrupted'
+  | 'confirmed'
+  | 'in_progress'
+  | 'completed'
+  | 'cancelled';
 
 export interface Booking {
   id: string;
+  bookingCode?: string;
   poolingGroupId: string;
+  proposalVersion?: number;
   shipmentId: string;
   businessId: string;
   transporterId: string;

@@ -8,17 +8,22 @@ from app.db.session import get_db
 from app.models.user import User, UserRole
 from app.schemas.trip import (
     CancelTripRequest,
+    CompleteStopRequest,
     CreateTripRequest,
     RecordTrackingRequest,
+    ReportStopIssueRequest,
     TrackingEventOut,
     TripResponse,
 )
 from app.services.trip_service import (
     cancel_scheduled_trip,
+    complete_trip_stop,
     create_trip,
     get_trip,
     list_trips,
+    mark_stop_arrived,
     record_tracking_event,
+    report_stop_issue,
     start_trip,
 )
 
@@ -94,3 +99,35 @@ def record_tracking_endpoint(
     db: Session = Depends(get_db),
 ) -> TrackingEventOut:
     return record_tracking_event(db, current_user, trip_id, payload)
+
+
+@router.post("/{trip_id}/stops/{stop_id}/arrive", response_model=TripResponse)
+def mark_stop_arrived_endpoint(
+    trip_id: UUID,
+    stop_id: UUID,
+    current_user: User = Depends(require_roles(UserRole.TRANSPORTER, UserRole.DRIVER, UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+) -> TripResponse:
+    return mark_stop_arrived(db, current_user, trip_id, stop_id)
+
+
+@router.post("/{trip_id}/stops/{stop_id}/complete", response_model=TripResponse)
+def complete_trip_stop_endpoint(
+    trip_id: UUID,
+    stop_id: UUID,
+    payload: CompleteStopRequest | None = None,
+    current_user: User = Depends(require_roles(UserRole.TRANSPORTER, UserRole.DRIVER, UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+) -> TripResponse:
+    return complete_trip_stop(db, current_user, trip_id, stop_id, payload or CompleteStopRequest())
+
+
+@router.post("/{trip_id}/stops/{stop_id}/issue", response_model=TripResponse)
+def report_stop_issue_endpoint(
+    trip_id: UUID,
+    stop_id: UUID,
+    payload: ReportStopIssueRequest,
+    current_user: User = Depends(require_roles(UserRole.TRANSPORTER, UserRole.DRIVER, UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+) -> TripResponse:
+    return report_stop_issue(db, current_user, trip_id, stop_id, payload)
